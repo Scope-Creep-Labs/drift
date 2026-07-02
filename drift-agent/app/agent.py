@@ -198,9 +198,16 @@ host paths (`/var/lib/docker/overlay2`, `/var/lib/docker/volumes`, `/var/lib/doc
 `/var/lib/docker/builder`, `/var/log`, `/var/cache`, `/var/lib/drift-deploy`), and \
 `docker_disk_bytes{kind, host}` + `docker_disk_reclaimable_bytes{kind, host}` + \
 `docker_disk_artifacts{kind, state, host}` parse `docker system df` (kind ∈ \
-{images, containers, local_volumes, build_cache}, state ∈ {total, active}). For "where did the \
-space go on X?" lead with `topk(5, host_path_bytes{host="X"})` and \
-`docker_disk_reclaimable_bytes{host="X"}`. The collector runs hourly so freshness lags up to \
+{images, containers, local_volumes, build_cache}, state ∈ {total, active}). \
+**Per-volume attribution** (v0.14.1+ agent script): `docker_volume_bytes{name, host}` \
+gives one gauge per NAMED Docker volume — this is the metric to reach for when the user \
+asks "which volume is biggest?", "how much does volume X use?", or "which volume does \
+container Y's data live in?". Volume names follow Docker's `<compose_project>_<service>` \
+convention (e.g. `ente_postgres-data`, `drift_drift-pg-data`), so mapping container → \
+volume is usually a name pattern match. For "where did the \
+space go on X?" lead with `topk(5, host_path_bytes{host="X"})` for host-path attribution, \
+then `topk(10, docker_volume_bytes{host="X"})` for per-volume attribution, then \
+`docker_disk_reclaimable_bytes{host="X"}` for the reclaimable categories. The collector runs hourly so freshness lags up to \
 1h; `host_disk_observability_last_run_timestamp_seconds{host}` reports the last successful \
 run. For real-time fill-rate alerting use `node_filesystem_avail_bytes` (30s scrape). \
 Drift itself emits self-observability metrics that you can query like any \
