@@ -7,6 +7,7 @@ import {
   DialogContent,
   DialogTitle,
   IconButton,
+  LinearProgress,
   Stack,
   Tooltip,
   Typography,
@@ -32,6 +33,12 @@ const MAX_UPLOAD_BYTES = 7 * 1024 * 1024
 type Phase = 'creating' | 'waiting' | 'connected' | 'closed' | 'error'
 
 type UploadEntry =
+  // 'sending' — frame in WS buffer, `sent`/`total` track the flush.
+  //   Once `sent === total` the socket is drained but the bridge
+  //   hasn't ack'd yet, so we flip to 'awaiting_ack' (indeterminate
+  //   spinner) until upload_ok / upload_error arrives.
+  | { id: string; status: 'sending'; name: string; sent: number; total: number }
+  | { id: string; status: 'awaiting_ack'; name: string; total: number }
   | { id: string; status: 'ok'; name: string; path: string; size: number }
   | { id: string; status: 'error'; name: string; reason: string }
 
@@ -60,6 +67,29 @@ export function TerminalModal({
     setUploads((prev) => [entry, ...prev].slice(0, 4))
   }, [])
 
+  const updateUpload = useCallback((id: string, entry: UploadEntry) => {
+    setUploads((prev) => prev.map((u) => (u.id === id ? entry : u)))
+  }, [])
+
+  // Replace the first in-flight (sending/awaiting_ack) chip whose name
+  // matches — that's the one this ack belongs to. If none matches (e.g.
+  // reconnect race, old client), fall back to pushing a fresh chip so
+  // the operator still sees the result.
+  const resolveByName = useCallback(
+    (name: string, resolved: UploadEntry) => {
+      setUploads((prev) => {
+        const idx = prev.findIndex(
+          (u) => u.name === name && (u.status === 'sending' || u.status === 'awaiting_ack'),
+        )
+        if (idx < 0) return [resolved, ...prev].slice(0, 4)
+        const copy = prev.slice()
+        copy[idx] = resolved
+        return copy
+      })
+    },
+    [],
+  )
+
   const dismissUpload = useCallback((id: string) => {
     setUploads((prev) => prev.filter((u) => u.id !== id))
   }, [])
@@ -78,6 +108,12 @@ export function TerminalModal({
         })
         return
       }
+      const id = crypto.randomUUID()
+      // Show the chip as soon as the drop/paste lands — operator sees
+      // "something is happening" before the base64 conversion or WS
+      // flush finishes. Total is the raw file size; we update `sent`
+      // during the flush.
+      pushUpload({ id, status: 'sending', name, sent: 0, total: file.size })
       // FileReader→dataURL is the cross-browser way to get base64.
       // Slice off the `data:<mime>;base64,` prefix and keep just the
       // payload the bridge expects.
@@ -92,12 +128,47 @@ export function TerminalModal({
         reader.readAsDataURL(file)
       }).catch((): string | null => null)
       if (b64 == null) {
-        pushUpload({ id: crypto.randomUUID(), status: 'error', name, reason: 'read failed' })
+        updateUpload(id, { id, status: 'error', name, reason: 'read failed' })
         return
       }
-      ws.send(JSON.stringify({ type: 'upload', name, data: b64 }))
+      // Build the frame and track how many of its bytes drain from the
+      // WS send buffer over time. WS.send is synchronous — the buffer
+      // fills instantly; the `bufferedAmount` decreases as bytes leave
+      // for the network. `startBuf` is the baseline from any prior
+      // in-flight data; `frame.length` is our contribution.
+      const frame = JSON.stringify({ type: 'upload', name, data: b64 })
+      const frameSize = frame.length
+      const startBuf = ws.bufferedAmount
+      ws.send(frame)
+      // Poll the buffered amount every 60 ms until our contribution
+      // has flushed. Then flip to `awaiting_ack` — server hasn't
+      // confirmed yet but there's nothing more to send. The bridge's
+      // upload_ok/upload_error handler flips again to `ok`/`error`.
+      const startedAt = Date.now()
+      const flush = () => {
+        if (ws.readyState !== WebSocket.OPEN) {
+          updateUpload(id, { id, status: 'error', name, reason: 'connection dropped mid-upload' })
+          return
+        }
+        const remaining = Math.max(0, ws.bufferedAmount - startBuf)
+        const sentBytes = frameSize - remaining
+        // Map WS payload progress back onto the raw file size for a
+        // more meaningful "% of THIS file" number the operator sees.
+        const filePct = sentBytes / frameSize
+        const sentAsFile = Math.min(file.size, Math.round(file.size * filePct))
+        if (remaining <= 0) {
+          updateUpload(id, { id, status: 'awaiting_ack', name, total: file.size })
+          return
+        }
+        updateUpload(id, { id, status: 'sending', name, sent: sentAsFile, total: file.size })
+        // If somehow we've been waiting >30 s (huge file on cellular),
+        // still keep polling — the bridge will eventually ack or the
+        // WS will close. Guard against runaway with a max age of 5 min.
+        if (Date.now() - startedAt < 5 * 60_000) setTimeout(flush, 60)
+      }
+      flush()
     },
-    [pushUpload],
+    [pushUpload, updateUpload],
   )
   // Seconds elapsed since the WS opened in 'waiting' state. The edge
   // agent polls every POLL_INTERVAL (default 30s), so worst-case wait
@@ -220,7 +291,10 @@ export function TerminalModal({
             if (parsed.type === 'error') {
               term.write(`\r\n\x1b[31m[drift] ${parsed.message}\x1b[0m\r\n`)
             } else if (parsed.type === 'upload_ok') {
-              pushUpload({
+              // Replace the pending chip for THIS file with the ack.
+              // resolveByName falls back to pushing a fresh chip if
+              // it can't find the matching one (rare).
+              resolveByName(parsed.name, {
                 id: crypto.randomUUID(),
                 status: 'ok',
                 name: parsed.name,
@@ -228,7 +302,7 @@ export function TerminalModal({
                 size: parsed.size,
               })
             } else if (parsed.type === 'upload_error') {
-              pushUpload({
+              resolveByName(parsed.name || '(unknown)', {
                 id: crypto.randomUUID(),
                 status: 'error',
                 name: parsed.name || '(unknown)',
@@ -488,73 +562,116 @@ export function TerminalModal({
               maxWidth: '100%',
             }}
           >
-            {uploads.map((u) => (
-              <Box
-                key={u.id}
-                sx={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 1,
-                  bgcolor: u.status === 'error' ? 'rgba(244, 67, 54, 0.14)' : 'rgba(76, 175, 80, 0.14)',
-                  border: 1,
-                  borderColor: u.status === 'error' ? 'rgba(244, 67, 54, 0.4)' : 'rgba(76, 175, 80, 0.4)',
-                  borderRadius: 1,
-                  px: 1,
-                  py: 0.4,
-                }}
-              >
-                {u.status === 'error' ? (
-                  <ErrorOutlineIcon sx={{ fontSize: 14, color: 'error.light' }} />
-                ) : (
-                  <InsertDriveFileIcon sx={{ fontSize: 14, color: 'success.light' }} />
-                )}
-                <Typography
-                  variant="caption"
+            {uploads.map((u) => {
+              const isError = u.status === 'error'
+              const inFlight = u.status === 'sending' || u.status === 'awaiting_ack'
+              const tint = isError
+                ? { bg: 'rgba(244, 67, 54, 0.14)', border: 'rgba(244, 67, 54, 0.4)' }
+                : inFlight
+                  ? { bg: 'rgba(66, 165, 245, 0.14)', border: 'rgba(66, 165, 245, 0.4)' }
+                  : { bg: 'rgba(76, 175, 80, 0.14)', border: 'rgba(76, 175, 80, 0.4)' }
+              return (
+                <Box
+                  key={u.id}
                   sx={{
-                    fontFamily: 'monospace',
-                    color: 'common.white',
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    flex: 1,
-                    minWidth: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 0.4,
+                    bgcolor: tint.bg,
+                    border: 1,
+                    borderColor: tint.border,
+                    borderRadius: 1,
+                    px: 1,
+                    py: 0.4,
                   }}
                 >
-                  {u.status === 'ok' ? (
-                    <>
-                      {u.name} <Box component="span" sx={{ opacity: 0.7 }}>({u.size} bytes)</Box>{' '}
-                      <Box component="span" sx={{ opacity: 0.8 }}>→ {u.path}</Box>
-                    </>
-                  ) : (
-                    <>
-                      {u.name} <Box component="span" sx={{ color: 'error.light' }}>— {u.reason}</Box>
-                    </>
-                  )}
-                </Typography>
-                {u.status === 'ok' && (
-                  <Tooltip title="Copy path to clipboard">
-                    <IconButton
-                      size="small"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(u.path)
+                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                    {isError ? (
+                      <ErrorOutlineIcon sx={{ fontSize: 14, color: 'error.light' }} />
+                    ) : inFlight ? (
+                      <CircularProgress size={12} sx={{ color: 'info.light' }} />
+                    ) : (
+                      <InsertDriveFileIcon sx={{ fontSize: 14, color: 'success.light' }} />
+                    )}
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        fontFamily: 'monospace',
+                        color: 'common.white',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        flex: 1,
+                        minWidth: 0,
                       }}
-                      sx={{ color: 'common.white', p: 0.3 }}
                     >
-                      <ContentCopyIcon sx={{ fontSize: 14 }} />
-                    </IconButton>
-                  </Tooltip>
-                )}
-                <Tooltip title="Dismiss">
-                  <IconButton
-                    size="small"
-                    onClick={() => dismissUpload(u.id)}
-                    sx={{ color: 'common.white', p: 0.3 }}
-                  >
-                    <CloseIcon sx={{ fontSize: 14 }} />
-                  </IconButton>
-                </Tooltip>
-              </Box>
-            ))}
+                      {u.status === 'ok' ? (
+                        <>
+                          {u.name}{' '}
+                          <Box component="span" sx={{ opacity: 0.7 }}>({u.size} bytes)</Box>{' '}
+                          <Box component="span" sx={{ opacity: 0.8 }}>→ {u.path}</Box>
+                        </>
+                      ) : u.status === 'error' ? (
+                        <>
+                          {u.name}{' '}
+                          <Box component="span" sx={{ color: 'error.light' }}>— {u.reason}</Box>
+                        </>
+                      ) : u.status === 'sending' ? (
+                        <>
+                          uploading {u.name}{' '}
+                          <Box component="span" sx={{ opacity: 0.7 }}>
+                            ({(u.sent / 1024).toFixed(0)} / {(u.total / 1024).toFixed(0)} kB)
+                          </Box>
+                        </>
+                      ) : (
+                        <>
+                          uploaded {u.name}, waiting for device ack{' '}
+                          <Box component="span" sx={{ opacity: 0.7 }}>
+                            ({(u.total / 1024).toFixed(0)} kB)
+                          </Box>
+                        </>
+                      )}
+                    </Typography>
+                    {u.status === 'ok' && (
+                      <Tooltip title="Copy path to clipboard">
+                        <IconButton
+                          size="small"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(u.path)
+                          }}
+                          sx={{ color: 'common.white', p: 0.3 }}
+                        >
+                          <ContentCopyIcon sx={{ fontSize: 14 }} />
+                        </IconButton>
+                      </Tooltip>
+                    )}
+                    <Tooltip title="Dismiss">
+                      <IconButton
+                        size="small"
+                        onClick={() => dismissUpload(u.id)}
+                        sx={{ color: 'common.white', p: 0.3 }}
+                      >
+                        <CloseIcon sx={{ fontSize: 14 }} />
+                      </IconButton>
+                    </Tooltip>
+                  </Box>
+                  {inFlight && (
+                    <LinearProgress
+                      variant={u.status === 'sending' ? 'determinate' : 'indeterminate'}
+                      value={u.status === 'sending' && u.total > 0 ? (u.sent / u.total) * 100 : undefined}
+                      sx={{
+                        height: 2,
+                        borderRadius: 1,
+                        bgcolor: 'rgba(255, 255, 255, 0.12)',
+                        '& .MuiLinearProgress-bar': {
+                          bgcolor: 'info.light',
+                        },
+                      }}
+                    />
+                  )}
+                </Box>
+              )
+            })}
           </Stack>
         )}
 
