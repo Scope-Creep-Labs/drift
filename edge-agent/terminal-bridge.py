@@ -13,8 +13,17 @@ process so a slow tty doesn't block reconciles.
 
 Control frames from the browser arrive as JSON text messages and are
 distinguished from terminal bytes (which are framed as binary). Today
-we only handle `{"type":"resize","cols":N,"rows":M}` to TIOCSWINSZ the
-pty.
+we handle:
+
+  `{"type":"resize","cols":N,"rows":M}`           TIOCSWINSZ the pty
+  `{"type":"upload","name":"foo","data":"b64..."}` write file into the
+                                                   host's /var/tmp/drift-
+                                                   uploads/<session>/<name>
+                                                   and echo path back
+
+For upload_ok / upload_error control frames going the OTHER direction
+(bridge → browser) see the `_notify` helper — the browser modal uses
+those to render a chip with a copy-to-clipboard button.
 
 Requires `python3` + `py3-websockets` + `util-linux` (for nsenter).
 The agent container's Dockerfile installs all three; the host kernel
@@ -23,11 +32,14 @@ must support PID/mount/uts namespace entry (every modern Linux does).
 from __future__ import annotations
 
 import asyncio
+import base64
 import fcntl
 import json
 import os
 import pty
+import re
 import struct
+import subprocess
 import sys
 import termios
 
@@ -37,6 +49,25 @@ from websockets.exceptions import ConnectionClosed
 
 # Sized for a single screen of output, balances throughput and latency.
 READ_CHUNK = 4096
+
+# Max single-frame WS payload. Set here (rather than defaulted at 1 MiB
+# in the websockets client) so a file drag-drop with base64 overhead
+# fits. 10 MiB ≈ 7.5 MB actual file — plenty for typical debug uploads
+# (config files, scripts, screenshots) without opening the door to a
+# rogue browser DoS'ing the bridge.
+WS_MAX_SIZE = 10 * 1024 * 1024
+
+# Where uploaded files land ON THE HOST — created inside the host's
+# mount namespace via nsenter. /var/tmp survives reboots on most
+# distros so a user who uploaded a file, disconnected, and came back
+# after a device reboot still has it. Cleaned up per-session on bridge
+# exit so we don't leave orphans forever if the operator forgets.
+UPLOAD_ROOT_ON_HOST = "/var/tmp/drift-uploads"
+
+# Filename hygiene: only ASCII printables, no path separators, cap
+# length. Anything else gets rewritten to `upload.<random>` so a
+# malformed name can't traverse out of the session dir.
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._+@=~,()\[\] \-]{1,255}$")
 
 
 def _set_winsize(fd: int, rows: int, cols: int) -> None:
@@ -130,9 +161,144 @@ async def _pty_to_ws(fd: int, ws) -> None:
             return
 
 
-async def _ws_to_pty(fd: int, ws) -> None:
+def _sanitize_name(raw: str) -> str:
+    """Reject anything that isn't a printable single-segment filename.
+    Callers get a safe fallback if the input doesn't parse cleanly —
+    never a path-traversal hazard."""
+    if not raw:
+        return "upload"
+    # basename first — clip any accidental "/foo/bar" from the client.
+    just_name = os.path.basename(raw.strip())
+    if _SAFE_NAME_RE.match(just_name):
+        return just_name
+    # Fall back to a deterministic-ish name so the operator still knows
+    # what showed up (base64 hash prefix of the original).
+    return "upload_" + base64.urlsafe_b64encode(raw.encode()).decode()[:12]
+
+
+def _host_mkdir_p(path: str) -> None:
+    """mkdir -p `path` in the HOST's mount namespace. Bridge runs inside
+    the drift-deploy-agent container; the operator's shell runs in
+    the host's namespaces via nsenter, so uploads have to land where
+    THAT shell can see them."""
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "mkdir", "-p", path],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # 0755 dir so the login user can traverse into it and read/write
+    # their own uploads. The files themselves ship 0644 (below).
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "chmod", "0755", path],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _host_rm_rf(path: str) -> None:
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "rm", "-rf", path],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _host_write_file(path: str, data: bytes) -> None:
+    """Write `data` to `path` in the HOST namespace. Uses `tee` because
+    Python's file APIs can't reach across mount namespaces without a
+    helper — `nsenter tee` is the standard trick.
+
+    Safety posture on the resulting file:
+      - **0644** (rw-r--r--) — owner-root can edit via sudo, everyone
+        else read-only. No execute anywhere — a pasted script never
+        runs by accident, only if the operator explicitly `chmod +x`s.
+      - **No setuid / setgid / sticky** — 0644 has none set.
+      - **Guaranteed regular file, not a symlink** — the pre-rm below
+        wipes any prior target so a stale symlink under the session
+        dir can't redirect `tee` at something we didn't intend. Session
+        dirs are unguessable UUIDs so cross-session tampering is
+        already a non-issue, but this is cheap defense in depth."""
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "rm", "-f", path],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "tee", path],
+        input=data,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "chmod", "0644", path],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _session_id_from_ws_url(ws_url: str) -> str:
+    """`wss://…/agent/terminal/ws/<uuid>` → `<uuid>`. Used to scope the
+    upload directory so parallel sessions don't collide."""
+    return ws_url.rsplit("/", 1)[-1] or "unknown"
+
+
+async def _notify(ws, payload: dict) -> None:
+    """Send a JSON control frame BACK to the browser (through the CP's
+    passthrough relay). The frontend's modal handles `upload_ok` /
+    `upload_error` by rendering a chip with a copy button."""
+    try:
+        await ws.send(json.dumps(payload))
+    except Exception:  # noqa: BLE001
+        pass  # WS gone — nothing to do; the byte-pump will unwind.
+
+
+async def _handle_upload(fd: int, ws, payload: dict, session_dir: str) -> None:
+    """Decode + write one uploaded file. Sends an upload_ok / upload_error
+    control frame + echoes a human-readable line into the pty so it's
+    visible in scrollback too."""
+    name = _sanitize_name(payload.get("name", ""))
+    b64 = payload.get("data", "")
+    if not b64:
+        await _notify(ws, {"type": "upload_error", "name": name, "reason": "empty data"})
+        return
+    try:
+        raw = base64.b64decode(b64, validate=False)
+    except Exception:  # noqa: BLE001
+        await _notify(ws, {"type": "upload_error", "name": name, "reason": "invalid base64"})
+        return
+    target = os.path.join(session_dir, name)
+    try:
+        _host_mkdir_p(session_dir)
+        _host_write_file(target, raw)
+    except subprocess.CalledProcessError as e:
+        msg = f"write failed (rc={e.returncode})"
+        await _notify(ws, {"type": "upload_error", "name": name, "reason": msg})
+        try:
+            os.write(fd, f"\r\n[drift] upload failed: {name} — {msg}\r\n".encode())
+        except OSError:
+            pass
+        return
+    await _notify(
+        ws,
+        {"type": "upload_ok", "name": name, "path": target, "size": len(raw)},
+    )
+    # And a pty echo for scrollback context — operator can `cat`, `mv`,
+    # `chmod` etc. against the path immediately.
+    try:
+        os.write(fd, f"\r\n[drift] uploaded: {target} ({len(raw)} bytes)\r\n".encode())
+    except OSError:
+        pass
+
+
+async def _ws_to_pty(fd: int, ws, session_dir: str) -> None:
     """Receive WS frames and write to the pty master. Binary frames are
-    raw stdin; text frames are JSON control messages."""
+    raw stdin; text frames are JSON control messages (resize + upload)."""
     async for msg in ws:
         if isinstance(msg, bytes):
             try:
@@ -140,18 +306,20 @@ async def _ws_to_pty(fd: int, ws) -> None:
             except OSError:
                 return
             continue
-        # Text frame — JSON control. Today only resize; ignore others
-        # quietly so we can extend the protocol without breaking older
-        # clients.
+        # Text frame — JSON control. Unknown types are ignored quietly
+        # so we can extend the protocol without breaking older clients.
         try:
             payload = json.loads(msg)
         except json.JSONDecodeError:
             continue
-        if payload.get("type") == "resize":
+        kind = payload.get("type")
+        if kind == "resize":
             try:
                 _set_winsize(fd, int(payload["rows"]), int(payload["cols"]))
             except (KeyError, TypeError, ValueError):
                 pass
+        elif kind == "upload":
+            await _handle_upload(fd, ws, payload, session_dir)
 
 
 async def run(ws_url: str, bearer: str) -> None:
@@ -172,15 +340,29 @@ async def run(ws_url: str, bearer: str) -> None:
     # which is enough to detect dead connections via TCP semantics.
     connect_kwargs = {
         header_kwarg: headers,
-        "max_size": 2 ** 20,
+        # 10 MiB per frame — leaves headroom for a base64-encoded ~7 MB
+        # file drag-dropped into the terminal modal. WS frames larger
+        # than this get rejected by the websockets client with a
+        # PayloadTooBig exception; the browser side surfaces that as
+        # a friendly upload_error control frame.
+        "max_size": WS_MAX_SIZE,
         "ping_interval": None,
         "ping_timeout": None,
         "close_timeout": 10,
     }
+    session_id = _session_id_from_ws_url(ws_url)
+    session_dir = os.path.join(UPLOAD_ROOT_ON_HOST, session_id)
     sys.stderr.write(f"terminal-bridge: connecting to {ws_url}\n")
+    # Pre-create the per-session upload scratch dir so the first drop
+    # doesn't race the mkdir. Best-effort; a failure just means the
+    # first upload's own _host_mkdir_p will do it (idempotent).
+    _host_mkdir_p(session_dir)
     try:
         async with websockets.connect(ws_url, **connect_kwargs) as ws:
-            sys.stderr.write("terminal-bridge: ws connected, spawning /bin/login\n")
+            sys.stderr.write(
+                f"terminal-bridge: ws connected, spawning /bin/login "
+                f"(uploads → {session_dir})\n"
+            )
             pid, fd = _spawn_login()
             try:
                 # FIRST_COMPLETED so a peer disconnect tears the session
@@ -189,7 +371,7 @@ async def run(ws_url: str, bearer: str) -> None:
                 done, pending = await asyncio.wait(
                     [
                         asyncio.create_task(_pty_to_ws(fd, ws)),
-                        asyncio.create_task(_ws_to_pty(fd, ws)),
+                        asyncio.create_task(_ws_to_pty(fd, ws, session_dir)),
                     ],
                     return_when=asyncio.FIRST_COMPLETED,
                 )
@@ -240,6 +422,13 @@ async def run(ws_url: str, bearer: str) -> None:
     except Exception as e:  # noqa: BLE001 — log to stderr so docker logs surfaces it
         sys.stderr.write(f"terminal-bridge: {e}\n")
         sys.exit(1)
+    finally:
+        # Reap the per-session upload scratch dir. Files under it are a
+        # transient shuttle for "get this bytes into the shell" — the
+        # operator was expected to `mv` / `cat` / edit them during the
+        # session. Leaving one dir per closed session forever would
+        # let /var/tmp bloat unbounded on long-lived devices.
+        _host_rm_rf(session_dir)
 
 
 def main() -> None:

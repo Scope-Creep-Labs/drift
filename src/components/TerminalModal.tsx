@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Box,
   Chip,
@@ -8,9 +8,13 @@ import {
   DialogTitle,
   IconButton,
   Stack,
+  Tooltip,
   Typography,
 } from '@mui/material'
 import CloseIcon from '@mui/icons-material/Close'
+import ContentCopyIcon from '@mui/icons-material/ContentCopy'
+import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline'
+import InsertDriveFileIcon from '@mui/icons-material/InsertDriveFile'
 import TerminalIcon from '@mui/icons-material/Terminal'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -19,7 +23,17 @@ import { deployApiBase, deployWsBase } from '../lib/apiBase'
 
 const DEPLOY_BASE = deployApiBase()
 
+// Max single-frame upload budget. Base64 has ~4/3 overhead so a 7 MB
+// raw file becomes a ~9.3 MB frame; bridge's WS max_size is 10 MiB.
+// Larger files would need chunking — deferred; 7 MB covers configs,
+// scripts, small logs, screenshots, most zips.
+const MAX_UPLOAD_BYTES = 7 * 1024 * 1024
+
 type Phase = 'creating' | 'waiting' | 'connected' | 'closed' | 'error'
+
+type UploadEntry =
+  | { id: string; status: 'ok'; name: string; path: string; size: number }
+  | { id: string; status: 'error'; name: string; reason: string }
 
 export function TerminalModal({
   open,
@@ -36,6 +50,55 @@ export function TerminalModal({
   const wsRef = useRef<WebSocket | null>(null)
   const [phase, setPhase] = useState<Phase>('creating')
   const [errMsg, setErrMsg] = useState<string | null>(null)
+  // Recent upload chips shown above the helper text. Bounded to the
+  // last 4 so a burst of drag-drops doesn't push the terminal off
+  // screen. Each entry carries its own id so React reconciles the
+  // right chip when we splice/remove.
+  const [uploads, setUploads] = useState<UploadEntry[]>([])
+
+  const pushUpload = useCallback((entry: UploadEntry) => {
+    setUploads((prev) => [entry, ...prev].slice(0, 4))
+  }, [])
+
+  const dismissUpload = useCallback((id: string) => {
+    setUploads((prev) => prev.filter((u) => u.id !== id))
+  }, [])
+
+  const uploadFile = useCallback(
+    async (file: File, forcedName?: string) => {
+      const ws = wsRef.current
+      if (!ws || ws.readyState !== WebSocket.OPEN) return
+      const name = forcedName || file.name || `pasted-${Date.now()}`
+      if (file.size > MAX_UPLOAD_BYTES) {
+        pushUpload({
+          id: crypto.randomUUID(),
+          status: 'error',
+          name,
+          reason: `file too large (${(file.size / 1024 / 1024).toFixed(1)} MB, max 7 MB)`,
+        })
+        return
+      }
+      // FileReader→dataURL is the cross-browser way to get base64.
+      // Slice off the `data:<mime>;base64,` prefix and keep just the
+      // payload the bridge expects.
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => {
+          const s = reader.result as string
+          const comma = s.indexOf(',')
+          resolve(comma >= 0 ? s.slice(comma + 1) : s)
+        }
+        reader.onerror = () => reject(reader.error)
+        reader.readAsDataURL(file)
+      }).catch((): string | null => null)
+      if (b64 == null) {
+        pushUpload({ id: crypto.randomUUID(), status: 'error', name, reason: 'read failed' })
+        return
+      }
+      ws.send(JSON.stringify({ type: 'upload', name, data: b64 }))
+    },
+    [pushUpload],
+  )
   // Seconds elapsed since the WS opened in 'waiting' state. The edge
   // agent polls every POLL_INTERVAL (default 30s), so worst-case wait
   // for a session to land is one poll cycle — showing the counter
@@ -144,9 +207,10 @@ export function TerminalModal({
 
       ws.onmessage = (ev) => {
         // Binary frames are pty stdio; text frames are status JSON the
-        // relay sends (e.g. "agent did not attach within 60s"). We
-        // surface text into the terminal so the operator sees the
-        // reason without needing devtools open.
+        // relay sends (e.g. "agent did not attach within 60s") OR
+        // upload_ok / upload_error control frames from the bridge.
+        // We surface unknown text into the terminal so the operator
+        // sees the reason without needing devtools open.
         if (ev.data instanceof ArrayBuffer) {
           term.write(new Uint8Array(ev.data))
           if (phase !== 'connected') setPhase('connected')
@@ -155,6 +219,21 @@ export function TerminalModal({
             const parsed = JSON.parse(ev.data)
             if (parsed.type === 'error') {
               term.write(`\r\n\x1b[31m[drift] ${parsed.message}\x1b[0m\r\n`)
+            } else if (parsed.type === 'upload_ok') {
+              pushUpload({
+                id: crypto.randomUUID(),
+                status: 'ok',
+                name: parsed.name,
+                path: parsed.path,
+                size: parsed.size,
+              })
+            } else if (parsed.type === 'upload_error') {
+              pushUpload({
+                id: crypto.randomUUID(),
+                status: 'error',
+                name: parsed.name || '(unknown)',
+                reason: parsed.reason || 'unknown error',
+              })
             }
           } catch {
             term.write(`\r\n${ev.data}\r\n`)
@@ -189,7 +268,60 @@ export function TerminalModal({
         setErrMsg('WebSocket error (check connectivity / nginx upgrade headers)')
       }
 
-      // 4) Handle window/modal resize → fit → send to bridge.
+      // 4a) Drag-and-drop of files onto the xterm container. Any file
+      // dropped becomes an upload. dragover is preventDefault'd so
+      // the browser doesn't navigate to the file.
+      const container = containerRef.current
+      const onDragOver = (e: DragEvent) => {
+        if (e.dataTransfer) {
+          e.dataTransfer.dropEffect = 'copy'
+          e.preventDefault()
+        }
+      }
+      const onDrop = (e: DragEvent) => {
+        if (!e.dataTransfer) return
+        const files = Array.from(e.dataTransfer.files || [])
+        if (files.length === 0) return
+        e.preventDefault()
+        for (const f of files) void uploadFile(f)
+      }
+      container?.addEventListener('dragover', onDragOver)
+      container?.addEventListener('drop', onDrop)
+
+      // 4b) Clipboard paste of files (⌘V / Ctrl+V after copying a file
+      // from Finder / Explorer) OR of an image blob (screenshot, image
+      // copied from a browser image). Text paste stays with xterm —
+      // we only preventDefault when we actually intercept.
+      //
+      // Attached at document scope so it fires regardless of exact
+      // focus target within the modal (xterm's own inner canvas vs
+      // its wrapping div, etc.). We only handle events while the modal
+      // is open (the effect cleanup removes the listener).
+      const onPaste = (e: ClipboardEvent) => {
+        const cd = e.clipboardData
+        if (!cd) return
+        // File paste path (Finder/Explorer copy → paste).
+        const files = Array.from(cd.files || [])
+        // Image paste path (screenshot / image blob in clipboard).
+        // Some browsers only surface these via items[].
+        const imageItems = Array.from(cd.items || []).filter(
+          (it) => it.kind === 'file' && it.type.startsWith('image/'),
+        )
+        if (files.length === 0 && imageItems.length === 0) return  // plain text → let xterm handle
+        e.preventDefault()
+        for (const f of files) void uploadFile(f)
+        for (const it of imageItems) {
+          const f = it.getAsFile()
+          if (!f) continue
+          // Clipboard images arrive with no `.name`; synthesize one so
+          // the operator can reference the path in the terminal.
+          const ext = (it.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '')
+          void uploadFile(f, `pasted-${Date.now()}.${ext}`)
+        }
+      }
+      document.addEventListener('paste', onPaste)
+
+      // 5) Handle window/modal resize → fit → send to bridge.
       const ro = new ResizeObserver(() => {
         try {
           fit.fit()
@@ -203,6 +335,9 @@ export function TerminalModal({
       // Cleanup is registered on the outer effect cleanup; record refs.
       ;(window as any).__driftTermCleanup = () => {
         ro.disconnect()
+        container?.removeEventListener('dragover', onDragOver)
+        container?.removeEventListener('drop', onDrop)
+        document.removeEventListener('paste', onPaste)
         try {
           ws.close()
         } catch {
@@ -342,6 +477,87 @@ export function TerminalModal({
             borderRadius: 1,
           }}
         />
+
+        {uploads.length > 0 && (
+          <Stack
+            direction="column"
+            spacing={0.5}
+            sx={{
+              mt: 1,
+              flexShrink: 0,
+              maxWidth: '100%',
+            }}
+          >
+            {uploads.map((u) => (
+              <Box
+                key={u.id}
+                sx={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 1,
+                  bgcolor: u.status === 'error' ? 'rgba(244, 67, 54, 0.14)' : 'rgba(76, 175, 80, 0.14)',
+                  border: 1,
+                  borderColor: u.status === 'error' ? 'rgba(244, 67, 54, 0.4)' : 'rgba(76, 175, 80, 0.4)',
+                  borderRadius: 1,
+                  px: 1,
+                  py: 0.4,
+                }}
+              >
+                {u.status === 'error' ? (
+                  <ErrorOutlineIcon sx={{ fontSize: 14, color: 'error.light' }} />
+                ) : (
+                  <InsertDriveFileIcon sx={{ fontSize: 14, color: 'success.light' }} />
+                )}
+                <Typography
+                  variant="caption"
+                  sx={{
+                    fontFamily: 'monospace',
+                    color: 'common.white',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {u.status === 'ok' ? (
+                    <>
+                      {u.name} <Box component="span" sx={{ opacity: 0.7 }}>({u.size} bytes)</Box>{' '}
+                      <Box component="span" sx={{ opacity: 0.8 }}>→ {u.path}</Box>
+                    </>
+                  ) : (
+                    <>
+                      {u.name} <Box component="span" sx={{ color: 'error.light' }}>— {u.reason}</Box>
+                    </>
+                  )}
+                </Typography>
+                {u.status === 'ok' && (
+                  <Tooltip title="Copy path to clipboard">
+                    <IconButton
+                      size="small"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(u.path)
+                      }}
+                      sx={{ color: 'common.white', p: 0.3 }}
+                    >
+                      <ContentCopyIcon sx={{ fontSize: 14 }} />
+                    </IconButton>
+                  </Tooltip>
+                )}
+                <Tooltip title="Dismiss">
+                  <IconButton
+                    size="small"
+                    onClick={() => dismissUpload(u.id)}
+                    sx={{ color: 'common.white', p: 0.3 }}
+                  >
+                    <CloseIcon sx={{ fontSize: 14 }} />
+                  </IconButton>
+                </Tooltip>
+              </Box>
+            ))}
+          </Stack>
+        )}
+
         <Typography
           variant="caption"
           sx={{
@@ -355,7 +571,8 @@ export function TerminalModal({
           }}
         >
           Log in as <code>drift</code> with the device's terminal password. Use{' '}
-          <code>sudo</code> for root operations.
+          <code>sudo</code> for root operations. Drop or paste files (⌘V) to upload —
+          appears at the path shown above.
         </Typography>
       </DialogContent>
     </Dialog>
