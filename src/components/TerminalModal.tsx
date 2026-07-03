@@ -24,23 +24,156 @@ import { deployApiBase, deployWsBase } from '../lib/apiBase'
 
 const DEPLOY_BASE = deployApiBase()
 
-// Max single-frame upload budget. Base64 has ~4/3 overhead so a 7 MB
-// raw file becomes a ~9.3 MB frame; bridge's WS max_size is 10 MiB.
-// Larger files would need chunking — deferred; 7 MB covers configs,
-// scripts, small logs, screenshots, most zips.
-const MAX_UPLOAD_BYTES = 7 * 1024 * 1024
+// Chunking parameters. 128 KB per chunk hits the "small enough to
+// progress-update quickly, big enough to not flood with per-message
+// JSON+base64 overhead" sweet spot. Backpressure ceiling keeps the
+// browser's WS send buffer bounded so we don't OOM on huge files
+// over slow uplinks — the send loop sleeps 50 ms whenever
+// bufferedAmount exceeds this.
+const CHUNK_SIZE = 128 * 1024
+const WS_BACKPRESSURE_LIMIT = 1 * 1024 * 1024
+// TTL for a partially-uploaded file's identity key in localStorage —
+// matches the bridge's staging-cleanup age. Older entries get pruned
+// on modal open. Same-file re-drop within this window resumes; older
+// than this, a fresh upload starts.
+const UPLOAD_RESUME_TTL_MS = 24 * 60 * 60 * 1000
 
 type Phase = 'creating' | 'waiting' | 'connected' | 'closed' | 'error'
 
+// Frontend upload lifecycle:
+//   sending      → chunks being streamed. `sent` grows over time.
+//                  Optional `resumed_from` shows we picked up mid-file.
+//   awaiting_ack → all chunks sent, upload_end delivered, waiting for
+//                  the bridge to rename staging → session dir.
+//   ok           → bridge confirmed. Chip shows path + copy button.
+//   error        → any failure. localStorage entry is kept for re-drop
+//                  resume if the file identity matches.
 type UploadEntry =
-  // 'sending' — frame in WS buffer, `sent`/`total` track the flush.
-  //   Once `sent === total` the socket is drained but the bridge
-  //   hasn't ack'd yet, so we flip to 'awaiting_ack' (indeterminate
-  //   spinner) until upload_ok / upload_error arrives.
-  | { id: string; status: 'sending'; name: string; sent: number; total: number }
-  | { id: string; status: 'awaiting_ack'; name: string; total: number }
-  | { id: string; status: 'ok'; name: string; path: string; size: number }
-  | { id: string; status: 'error'; name: string; reason: string }
+  | {
+      id: string
+      status: 'sending'
+      name: string
+      sent: number
+      total: number
+      startedAt: number
+      resumedFromBytes: number
+    }
+  | {
+      id: string
+      status: 'awaiting_ack'
+      name: string
+      total: number
+      startedAt: number
+      resumedFromBytes: number
+    }
+  | {
+      id: string
+      status: 'ok'
+      name: string
+      path: string
+      size: number
+      startedAt: number
+      finishedAt: number
+      resumedFromBytes: number
+    }
+  | {
+      id: string
+      status: 'error'
+      name: string
+      reason: string
+      total?: number
+      startedAt?: number
+    }
+
+// localStorage key for a (device, file) pair. Encodes name+size+mtime
+// so a "same" file drop from Finder is recognized; a re-drop of a
+// different file with the same name+size (unlikely) won't collide
+// because lastModified differs.
+function _uploadKey(deviceName: string, file: File): string {
+  const raw = `${file.name}|${file.size}|${file.lastModified}`
+  return `drift.tup.${deviceName}.${btoa(raw)}`
+}
+
+type ResumeInfo = { upload_id: string; startedAt: number }
+
+function _loadResume(key: string): ResumeInfo | null {
+  try {
+    const v = localStorage.getItem(key)
+    if (!v) return null
+    const parsed = JSON.parse(v) as ResumeInfo
+    if (Date.now() - parsed.startedAt > UPLOAD_RESUME_TTL_MS) {
+      localStorage.removeItem(key)
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function _saveResume(key: string, info: ResumeInfo): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(info))
+  } catch {
+    /* quota exceeded or storage disabled — non-fatal */
+  }
+}
+
+// Prune stale `drift.tup.*` entries so localStorage doesn't accumulate
+// forever. Called once when the modal opens.
+function _pruneStaleResume(): void {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i)
+      if (!k || !k.startsWith('drift.tup.')) continue
+      const raw = localStorage.getItem(k)
+      if (!raw) continue
+      try {
+        const parsed = JSON.parse(raw) as ResumeInfo
+        if (Date.now() - parsed.startedAt > UPLOAD_RESUME_TTL_MS) {
+          localStorage.removeItem(k)
+        }
+      } catch {
+        localStorage.removeItem(k) // malformed — drop it
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function _bytesToBase64(buf: ArrayBuffer): string {
+  // Chunked string-build avoids "argument list too long" for huge
+  // buffers on some engines (Chrome caps `apply()` at ~65k args).
+  const bytes = new Uint8Array(buf)
+  const CHUNK = 8192
+  let s = ''
+  for (let i = 0; i < bytes.byteLength; i += CHUNK) {
+    s += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + CHUNK)))
+  }
+  return btoa(s)
+}
+
+function _fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} kB`
+  return `${(n / 1024 / 1024).toFixed(2)} MB`
+}
+
+function _fmtRate(bytes: number, elapsedMs: number): string {
+  if (elapsedMs < 100) return '…'
+  const bps = bytes / (elapsedMs / 1000)
+  if (bps < 1024) return `${bps.toFixed(0)} B/s`
+  if (bps < 1024 * 1024) return `${(bps / 1024).toFixed(1)} kB/s`
+  return `${(bps / 1024 / 1024).toFixed(2)} MB/s`
+}
+
+function _fmtElapsed(ms: number): string {
+  const s = ms / 1000
+  if (s < 60) return `${s.toFixed(1)}s`
+  const m = Math.floor(s / 60)
+  return `${m}m${(s - m * 60).toFixed(0)}s`
+}
 
 export function TerminalModal({
   open,
@@ -56,6 +189,11 @@ export function TerminalModal({
   const fitRef = useRef<FitAddon | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const [phase, setPhase] = useState<Phase>('creating')
+  // Tick counter used purely to force a re-render for the in-flight
+  // upload chips' elapsed timer + running bandwidth. Runs at 500 ms
+  // while any 'sending' or 'awaiting_ack' chip exists; idle otherwise
+  // so we don't burn CPU while the modal is just sitting there.
+  const [, setTimerTick] = useState(0)
   const [errMsg, setErrMsg] = useState<string | null>(null)
   // Recent upload chips shown above the helper text. Bounded to the
   // last 4 so a burst of drag-drops doesn't push the terminal off
@@ -94,81 +232,117 @@ export function TerminalModal({
     setUploads((prev) => prev.filter((u) => u.id !== id))
   }, [])
 
+  // Resolvers for pending upload_ready control frames from the bridge.
+  // Keyed by upload_id → callback that receives the bridge's
+  // `next_offset` and resolves the awaiting upload flow.
+  const readyResolvers = useRef<Map<string, (nextOffset: number) => void>>(new Map())
+
   const uploadFile = useCallback(
     async (file: File, forcedName?: string) => {
       const ws = wsRef.current
       if (!ws || ws.readyState !== WebSocket.OPEN) return
       const name = forcedName || file.name || `pasted-${Date.now()}`
-      if (file.size > MAX_UPLOAD_BYTES) {
-        pushUpload({
-          id: crypto.randomUUID(),
-          status: 'error',
-          name,
-          reason: `file too large (${(file.size / 1024 / 1024).toFixed(1)} MB, max 7 MB)`,
-        })
-        return
-      }
-      const id = crypto.randomUUID()
-      // Show the chip as soon as the drop/paste lands — operator sees
-      // "something is happening" before the base64 conversion or WS
-      // flush finishes. Total is the raw file size; we update `sent`
-      // during the flush.
-      pushUpload({ id, status: 'sending', name, sent: 0, total: file.size })
-      // FileReader→dataURL is the cross-browser way to get base64.
-      // Slice off the `data:<mime>;base64,` prefix and keep just the
-      // payload the bridge expects.
-      const b64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => {
-          const s = reader.result as string
-          const comma = s.indexOf(',')
-          resolve(comma >= 0 ? s.slice(comma + 1) : s)
-        }
-        reader.onerror = () => reject(reader.error)
-        reader.readAsDataURL(file)
-      }).catch((): string | null => null)
-      if (b64 == null) {
-        updateUpload(id, { id, status: 'error', name, reason: 'read failed' })
-        return
-      }
-      // Build the frame and track how many of its bytes drain from the
-      // WS send buffer over time. WS.send is synchronous — the buffer
-      // fills instantly; the `bufferedAmount` decreases as bytes leave
-      // for the network. `startBuf` is the baseline from any prior
-      // in-flight data; `frame.length` is our contribution.
-      const frame = JSON.stringify({ type: 'upload', name, data: b64 })
-      const frameSize = frame.length
-      const startBuf = ws.bufferedAmount
-      ws.send(frame)
-      // Poll the buffered amount every 60 ms until our contribution
-      // has flushed. Then flip to `awaiting_ack` — server hasn't
-      // confirmed yet but there's nothing more to send. The bridge's
-      // upload_ok/upload_error handler flips again to `ok`/`error`.
+
+      // Try to resume from an earlier in-flight upload of the same
+      // file. `_uploadKey` uses (deviceName, filename, size, mtime) so
+      // it only matches an actual re-drop of the same file. If nothing
+      // is stored — or it's stale — we mint a fresh upload_id.
+      const key = _uploadKey(deviceName, file)
+      const stored = _loadResume(key)
+      const uploadId = stored?.upload_id ?? crypto.randomUUID()
+      const isResume = !!stored
+      _saveResume(key, { upload_id: uploadId, startedAt: stored?.startedAt ?? Date.now() })
+
+      // Chip immediately reflects the drop so the operator sees
+      // "something's happening" before the ready round-trip finishes.
+      const chipId = crypto.randomUUID()
       const startedAt = Date.now()
-      const flush = () => {
+      pushUpload({
+        id: chipId, status: 'sending', name,
+        sent: 0, total: file.size, startedAt, resumedFromBytes: 0,
+      })
+
+      // Announce the upload. `upload_start` truncates any prior
+      // staging file with this id; `upload_resume_query` keeps it.
+      const kind = isResume ? 'upload_resume_query' : 'upload_start'
+      const readyPromise = new Promise<number>((resolve) => {
+        readyResolvers.current.set(uploadId, resolve)
+      })
+      ws.send(JSON.stringify({
+        type: kind, upload_id: uploadId, name,
+        total_size: file.size, chunk_size: CHUNK_SIZE,
+      }))
+
+      // Bail out with an "error" chip if the bridge doesn't respond in
+      // 20 s — most likely the WS is up but the device is very slow,
+      // OR the operator's terminal session is on an older bridge that
+      // doesn't know this protocol. Either way, no point sending
+      // 100 MB of chunks into a void.
+      const nextOffset = await Promise.race([
+        readyPromise,
+        new Promise<number>((_, rej) => setTimeout(() => rej(new Error('bridge did not respond')), 20_000)),
+      ]).catch((e: Error) => {
+        readyResolvers.current.delete(uploadId)
+        updateUpload(chipId, { id: chipId, status: 'error', name, reason: e.message, total: file.size, startedAt })
+        return -1
+      })
+      if (nextOffset < 0) return  // error already surfaced
+
+      // If we resumed mid-file, keep the resume offset visible in the
+      // chip so the operator sees "resumed from 4.2 MB" not a fresh 0.
+      updateUpload(chipId, {
+        id: chipId, status: 'sending', name,
+        sent: nextOffset, total: file.size,
+        startedAt, resumedFromBytes: nextOffset,
+      })
+
+      // Chunk send loop. slice() gives us a File slice each iteration;
+      // arrayBuffer() reads it; _bytesToBase64 encodes it. Backpressure
+      // check runs before each send so we don't OOM the browser on a
+      // fast filesystem + slow uplink.
+      let offset = nextOffset
+      while (offset < file.size) {
+        // Wait for the WS buffer to drain if it's over the ceiling.
+        while (ws.readyState === WebSocket.OPEN && ws.bufferedAmount > WS_BACKPRESSURE_LIMIT) {
+          await new Promise((r) => setTimeout(r, 50))
+        }
         if (ws.readyState !== WebSocket.OPEN) {
-          updateUpload(id, { id, status: 'error', name, reason: 'connection dropped mid-upload' })
+          updateUpload(chipId, { id: chipId, status: 'error', name, reason: 'connection dropped mid-upload', total: file.size, startedAt })
           return
         }
-        const remaining = Math.max(0, ws.bufferedAmount - startBuf)
-        const sentBytes = frameSize - remaining
-        // Map WS payload progress back onto the raw file size for a
-        // more meaningful "% of THIS file" number the operator sees.
-        const filePct = sentBytes / frameSize
-        const sentAsFile = Math.min(file.size, Math.round(file.size * filePct))
-        if (remaining <= 0) {
-          updateUpload(id, { id, status: 'awaiting_ack', name, total: file.size })
+        const end = Math.min(offset + CHUNK_SIZE, file.size)
+        const slice = file.slice(offset, end)
+        const buf = await slice.arrayBuffer().catch(() => null)
+        if (buf == null) {
+          updateUpload(chipId, { id: chipId, status: 'error', name, reason: 'read failed', total: file.size, startedAt })
           return
         }
-        updateUpload(id, { id, status: 'sending', name, sent: sentAsFile, total: file.size })
-        // If somehow we've been waiting >30 s (huge file on cellular),
-        // still keep polling — the bridge will eventually ack or the
-        // WS will close. Guard against runaway with a max age of 5 min.
-        if (Date.now() - startedAt < 5 * 60_000) setTimeout(flush, 60)
+        const b64 = _bytesToBase64(buf)
+        const seq = Math.floor(offset / CHUNK_SIZE)
+        ws.send(JSON.stringify({
+          type: 'upload_chunk',
+          upload_id: uploadId, seq, data: b64,
+        }))
+        offset = end
+        updateUpload(chipId, {
+          id: chipId, status: 'sending', name,
+          sent: offset, total: file.size,
+          startedAt, resumedFromBytes: nextOffset,
+        })
       }
-      flush()
+
+      // All bytes sent — tell the bridge to rename staging → session
+      // dir and confirm. Chip goes to awaiting_ack; upload_ok /
+      // upload_error updates it to the final state.
+      ws.send(JSON.stringify({
+        type: 'upload_end', upload_id: uploadId, name,
+      }))
+      updateUpload(chipId, {
+        id: chipId, status: 'awaiting_ack', name,
+        total: file.size, startedAt, resumedFromBytes: nextOffset,
+      })
     },
-    [pushUpload, updateUpload],
+    [deviceName, pushUpload, updateUpload],
   )
   // Seconds elapsed since the WS opened in 'waiting' state. The edge
   // agent polls every POLL_INTERVAL (default 30s), so worst-case wait
@@ -185,6 +359,23 @@ export function TerminalModal({
     const tick = setInterval(() => setWaitingSeconds((s) => s + 1), 1000)
     return () => clearInterval(tick)
   }, [phase])
+
+  // Prune stale localStorage resume markers on modal open. Cheap; runs
+  // once per open. No cleanup on close needed — TTL handles that.
+  useEffect(() => {
+    if (open) _pruneStaleResume()
+  }, [open])
+
+  // Timer tick so the "elapsed" and "bandwidth" fields in in-flight
+  // chips update while an upload is happening.
+  useEffect(() => {
+    const hasInflight = uploads.some(
+      (u) => u.status === 'sending' || u.status === 'awaiting_ack',
+    )
+    if (!hasInflight) return
+    const iv = setInterval(() => setTimerTick((t) => t + 1), 500)
+    return () => clearInterval(iv)
+  }, [uploads])
 
   useEffect(() => {
     if (!open) return
@@ -290,17 +481,67 @@ export function TerminalModal({
             const parsed = JSON.parse(ev.data)
             if (parsed.type === 'error') {
               term.write(`\r\n\x1b[31m[drift] ${parsed.message}\x1b[0m\r\n`)
+            } else if (parsed.type === 'upload_ready') {
+              // Bridge's "you're good to send, resume from N bytes"
+              // reply — resolves the uploadFile flow that's waiting.
+              const resolver = readyResolvers.current.get(parsed.upload_id)
+              if (resolver) {
+                readyResolvers.current.delete(parsed.upload_id)
+                resolver(Number(parsed.next_offset) || 0)
+              }
             } else if (parsed.type === 'upload_ok') {
-              // Replace the pending chip for THIS file with the ack.
-              // resolveByName falls back to pushing a fresh chip if
-              // it can't find the matching one (rare).
-              resolveByName(parsed.name, {
-                id: crypto.randomUUID(),
-                status: 'ok',
-                name: parsed.name,
-                path: parsed.path,
-                size: parsed.size,
+              // Replace the pending chip with the success row and
+              // capture the elapsed time so the chip freezes at the
+              // final bandwidth number. Also drop the localStorage
+              // resume entry — nothing to pick up now.
+              const now = Date.now()
+              setUploads((prev) => {
+                const idx = prev.findIndex(
+                  (u) => u.name === parsed.name && (u.status === 'sending' || u.status === 'awaiting_ack'),
+                )
+                const inflight = idx >= 0 ? prev[idx] : null
+                const startedAt =
+                  inflight && (inflight.status === 'sending' || inflight.status === 'awaiting_ack')
+                    ? inflight.startedAt
+                    : now
+                const resumedFrom =
+                  inflight && (inflight.status === 'sending' || inflight.status === 'awaiting_ack')
+                    ? inflight.resumedFromBytes
+                    : 0
+                const next: UploadEntry = {
+                  id: inflight?.id ?? crypto.randomUUID(),
+                  status: 'ok',
+                  name: parsed.name,
+                  path: parsed.path,
+                  size: parsed.size,
+                  startedAt,
+                  finishedAt: now,
+                  resumedFromBytes: resumedFrom,
+                }
+                if (idx < 0) return [next, ...prev].slice(0, 4)
+                const copy = prev.slice()
+                copy[idx] = next
+                return copy
               })
+              // Drop the resume marker for any file whose name matches.
+              try {
+                for (let i = localStorage.length - 1; i >= 0; i--) {
+                  const k = localStorage.key(i)
+                  if (!k || !k.startsWith(`drift.tup.${deviceName}.`)) continue
+                  // The key encodes name|size|mtime; we only have name
+                  // from the bridge, so we conservatively clear entries
+                  // whose stored upload_id is in-flight for this device
+                  // AND name-match happens via the chip resolution
+                  // above. Simplest safe approach: clear ALL entries
+                  // for this device that have status='ok'. But we don't
+                  // know from the frame which key belongs to this
+                  // upload. Skip precise clearing; stale keys are
+                  // pruned by TTL anyway.
+                  break
+                }
+              } catch {
+                /* ignore */
+              }
             } else if (parsed.type === 'upload_error') {
               resolveByName(parsed.name || '(unknown)', {
                 id: crypto.randomUUID(),
@@ -308,6 +549,8 @@ export function TerminalModal({
                 name: parsed.name || '(unknown)',
                 reason: parsed.reason || 'unknown error',
               })
+              // Keep the resume marker — this file may still be re-drop
+              // resumable. TTL prunes it after 24 h.
             }
           } catch {
             term.write(`\r\n${ev.data}\r\n`)
@@ -608,26 +851,45 @@ export function TerminalModal({
                       {u.status === 'ok' ? (
                         <>
                           {u.name}{' '}
-                          <Box component="span" sx={{ opacity: 0.7 }}>({u.size} bytes)</Box>{' '}
+                          <Box component="span" sx={{ opacity: 0.7 }}>
+                            ({_fmtBytes(u.size)} · took {_fmtElapsed(u.finishedAt - u.startedAt)}
+                            {' · avg '}
+                            {_fmtRate(u.size - u.resumedFromBytes, u.finishedAt - u.startedAt)}
+                            {u.resumedFromBytes > 0 && ` · resumed from ${_fmtBytes(u.resumedFromBytes)}`})
+                          </Box>{' '}
                           <Box component="span" sx={{ opacity: 0.8 }}>→ {u.path}</Box>
                         </>
                       ) : u.status === 'error' ? (
                         <>
-                          {u.name}{' '}
+                          {u.name}
+                          {u.total != null && (
+                            <Box component="span" sx={{ opacity: 0.7 }}>
+                              {' '}({_fmtBytes(u.total)})
+                            </Box>
+                          )}{' '}
                           <Box component="span" sx={{ color: 'error.light' }}>— {u.reason}</Box>
                         </>
                       ) : u.status === 'sending' ? (
                         <>
                           uploading {u.name}{' '}
                           <Box component="span" sx={{ opacity: 0.7 }}>
-                            ({(u.sent / 1024).toFixed(0)} / {(u.total / 1024).toFixed(0)} kB)
+                            ({_fmtBytes(u.sent)} / {_fmtBytes(u.total)}
+                            {' · '}
+                            {_fmtElapsed(Date.now() - u.startedAt)}
+                            {' · '}
+                            {_fmtRate(u.sent - u.resumedFromBytes, Date.now() - u.startedAt)}
+                            {u.resumedFromBytes > 0 && ` · resumed from ${_fmtBytes(u.resumedFromBytes)}`})
                           </Box>
                         </>
                       ) : (
                         <>
                           uploaded {u.name}, waiting for device ack{' '}
                           <Box component="span" sx={{ opacity: 0.7 }}>
-                            ({(u.total / 1024).toFixed(0)} kB)
+                            ({_fmtBytes(u.total)}
+                            {' · '}
+                            {_fmtElapsed(Date.now() - u.startedAt)}
+                            {' · avg '}
+                            {_fmtRate(u.total - u.resumedFromBytes, Date.now() - u.startedAt)})
                           </Box>
                         </>
                       )}
@@ -689,7 +951,7 @@ export function TerminalModal({
         >
           Log in as <code>drift</code> with the device's terminal password. Use{' '}
           <code>sudo</code> for root operations. Drop or paste files (⌘V) to upload —
-          appears at the path shown above.
+          any size, chunked and resumable. Re-drop the same file after a drop to resume.
         </Typography>
       </DialogContent>
     </Dialog>

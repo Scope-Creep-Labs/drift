@@ -12,18 +12,35 @@ The bash agent is single-threaded; each session gets its own Python
 process so a slow tty doesn't block reconciles.
 
 Control frames from the browser arrive as JSON text messages and are
-distinguished from terminal bytes (which are framed as binary). Today
-we handle:
+distinguished from terminal bytes (which are framed as binary). We
+handle:
 
-  `{"type":"resize","cols":N,"rows":M}`           TIOCSWINSZ the pty
-  `{"type":"upload","name":"foo","data":"b64..."}` write file into the
-                                                   host's /var/tmp/drift-
-                                                   uploads/<session>/<name>
-                                                   and echo path back
+  `{"type":"resize","cols":N,"rows":M}`
+     TIOCSWINSZ the pty.
 
-For upload_ok / upload_error control frames going the OTHER direction
-(bridge → browser) see the `_notify` helper — the browser modal uses
-those to render a chip with a copy-to-clipboard button.
+  `{"type":"upload_start","upload_id":"…","name":"foo","total_size":N}`
+  `{"type":"upload_chunk","upload_id":"…","seq":N,"data":"b64…"}`
+  `{"type":"upload_end","upload_id":"…","name":"foo"}`
+  `{"type":"upload_resume_query","upload_id":"…","name":"foo","total_size":N}`
+     Chunked upload protocol (v0.1.73+). Files are staged at
+     /var/tmp/drift-uploads/.staging/<upload_id>.raw on the HOST and
+     appended chunk-by-chunk. On upload_end the file is renamed into
+     the session dir with the sanitized name. upload_resume_query
+     lets a browser re-drop the same file (identified by
+     (device,name,size) in localStorage) and pick up from wherever the
+     staging file currently sits — key for spotty uplinks.
+
+Bridge → browser control frames (in response, or as status):
+
+  `{"type":"upload_ready","upload_id":"…","next_offset":N}`
+     Answers upload_start / upload_resume_query. next_offset is the
+     byte the browser should start sending from (0 for a fresh
+     start, > 0 for a resume).
+  `{"type":"upload_ok","upload_id":"…","name":"…","path":"…","size":N}`
+  `{"type":"upload_error","upload_id":"…","name":"…","reason":"…"}`
+
+The browser modal renders these as a chip with a copy-to-clipboard
+button, elapsed timer, and running avg bandwidth.
 
 Requires `python3` + `py3-websockets` + `util-linux` (for nsenter).
 The agent container's Dockerfile installs all three; the host kernel
@@ -64,10 +81,22 @@ WS_MAX_SIZE = 10 * 1024 * 1024
 # exit so we don't leave orphans forever if the operator forgets.
 UPLOAD_ROOT_ON_HOST = "/var/tmp/drift-uploads"
 
+# Staging dir is SHARED across sessions so a chunked upload can survive
+# a WS drop + fresh terminal session — the second bridge process picks
+# up where the first left off. Purged of stale files (mtime >24h) at
+# each bridge startup so operators don't accumulate half-completed
+# transfers indefinitely.
+STAGING_DIR_ON_HOST = f"{UPLOAD_ROOT_ON_HOST}/.staging"
+STAGING_MAX_AGE_MIN = 24 * 60
+
 # Filename hygiene: only ASCII printables, no path separators, cap
-# length. Anything else gets rewritten to `upload.<random>` so a
+# length. Anything else gets rewritten to `upload_<hash>` so a
 # malformed name can't traverse out of the session dir.
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._+@=~,()\[\] \-]{1,255}$")
+# Upload IDs from the browser must be safe as filenames too — reject
+# anything that isn't hex/dash/underscore so we can't be tricked into
+# writing outside the staging dir.
+_SAFE_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
 
 def _set_winsize(fd: int, rows: int, cols: int) -> None:
@@ -206,6 +235,69 @@ def _host_rm_rf(path: str) -> None:
     )
 
 
+def _host_append_bytes(path: str, data: bytes) -> None:
+    """Append `data` to `path` in the HOST namespace. Used by the chunked
+    upload protocol — each chunk grows the staging file. `tee -a`
+    opens with O_APPEND so the write is atomic w.r.t. other appenders
+    (not that we have any; the bridge is single-writer per file)."""
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "tee", "-a", path],
+        input=data,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _host_file_size(path: str) -> int:
+    """Bytes in `path` on the host, or 0 if the file doesn't exist. Used
+    by the resume path — a browser reconnects with a known upload_id
+    and we tell it "you'd already sent me this many bytes; continue
+    from there."""
+    r = subprocess.run(
+        ["nsenter", "-m", "-t", "1", "stat", "-c", "%s", path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return 0
+    try:
+        return int(r.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def _host_rename(src: str, dst: str) -> None:
+    """Atomically move `src` → `dst` on the host (`mv` is a no-op rename
+    when both are on the same filesystem, which they are inside /var/tmp)."""
+    subprocess.run(
+        ["nsenter", "-m", "-t", "1", "mv", "-f", src, dst],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _host_purge_stale_staging() -> None:
+    """Delete staging files older than STAGING_MAX_AGE_MIN. Called at
+    bridge startup so a device that's been running many sessions
+    doesn't accumulate orphaned partial uploads forever. Errors are
+    silently ignored — this is best-effort housekeeping."""
+    subprocess.run(
+        [
+            "nsenter", "-m", "-t", "1",
+            "find", STAGING_DIR_ON_HOST,
+            "-type", "f",
+            "-mmin", f"+{STAGING_MAX_AGE_MIN}",
+            "-delete",
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def _host_write_file(path: str, data: bytes) -> None:
     """Write `data` to `path` in the HOST namespace. Uses `tee` because
     Python's file APIs can't reach across mount namespaces without a
@@ -258,47 +350,145 @@ async def _notify(ws, payload: dict) -> None:
         pass  # WS gone — nothing to do; the byte-pump will unwind.
 
 
-async def _handle_upload(fd: int, ws, payload: dict, session_dir: str) -> None:
-    """Decode + write one uploaded file. Sends an upload_ok / upload_error
-    control frame + echoes a human-readable line into the pty so it's
-    visible in scrollback too."""
-    name = _sanitize_name(payload.get("name", ""))
+def _staging_path(upload_id: str) -> str:
+    """`.staging/<upload_id>.raw` on the host. Assumes `upload_id` has
+    already been validated against `_SAFE_UPLOAD_ID_RE`."""
+    return os.path.join(STAGING_DIR_ON_HOST, f"{upload_id}.raw")
+
+
+async def _handle_upload_start_or_resume(ws, payload: dict, is_resume: bool) -> None:
+    """Common path for `upload_start` and `upload_resume_query`: validate
+    the upload_id, ensure the staging dir exists, and reply with
+    upload_ready telling the browser where to pick up.
+
+    For a fresh start (is_resume=False) we truncate any pre-existing
+    staging file so a coincidental upload_id collision or a re-drop of
+    a different file with the same key restarts cleanly. For a resume,
+    we KEEP the existing staging file and report its current size so
+    the browser skips ahead."""
+    upload_id = str(payload.get("upload_id", ""))
+    name = _sanitize_name(str(payload.get("name", "")))
+    if not _SAFE_UPLOAD_ID_RE.match(upload_id):
+        await _notify(ws, {
+            "type": "upload_error",
+            "upload_id": upload_id, "name": name,
+            "reason": "invalid upload_id",
+        })
+        return
+    _host_mkdir_p(STAGING_DIR_ON_HOST)
+    staging = _staging_path(upload_id)
+    if is_resume:
+        offset = _host_file_size(staging)
+    else:
+        # Fresh start — nuke any prior staging file for this id so we
+        # begin from 0. `rm -f` is safe (no-op if absent).
+        subprocess.run(
+            ["nsenter", "-m", "-t", "1", "rm", "-f", staging],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        offset = 0
+    await _notify(ws, {
+        "type": "upload_ready",
+        "upload_id": upload_id,
+        "name": name,
+        "next_offset": offset,
+    })
+
+
+async def _handle_upload_chunk(ws, payload: dict) -> None:
+    """Append one chunk's decoded bytes to the upload's staging file.
+    Errors bubble up as upload_error control frames; the browser stops
+    sending further chunks for that upload_id."""
+    upload_id = str(payload.get("upload_id", ""))
+    if not _SAFE_UPLOAD_ID_RE.match(upload_id):
+        await _notify(ws, {
+            "type": "upload_error",
+            "upload_id": upload_id, "name": "",
+            "reason": "invalid upload_id",
+        })
+        return
     b64 = payload.get("data", "")
     if not b64:
-        await _notify(ws, {"type": "upload_error", "name": name, "reason": "empty data"})
-        return
+        return  # empty chunks are benign (browser may end early)
     try:
         raw = base64.b64decode(b64, validate=False)
     except Exception:  # noqa: BLE001
-        await _notify(ws, {"type": "upload_error", "name": name, "reason": "invalid base64"})
+        await _notify(ws, {
+            "type": "upload_error",
+            "upload_id": upload_id, "name": "",
+            "reason": "invalid base64 in chunk",
+        })
+        return
+    try:
+        _host_append_bytes(_staging_path(upload_id), raw)
+    except subprocess.CalledProcessError as e:
+        await _notify(ws, {
+            "type": "upload_error",
+            "upload_id": upload_id, "name": "",
+            "reason": f"chunk append failed (rc={e.returncode})",
+        })
+
+
+async def _handle_upload_end(fd: int, ws, payload: dict, session_dir: str) -> None:
+    """Finalize a chunked upload: verify the staging file exists, rename
+    into the session dir with the sanitized name, chmod, tell the
+    browser + echo the path into the pty."""
+    upload_id = str(payload.get("upload_id", ""))
+    name = _sanitize_name(str(payload.get("name", "")))
+    if not _SAFE_UPLOAD_ID_RE.match(upload_id):
+        await _notify(ws, {
+            "type": "upload_error",
+            "upload_id": upload_id, "name": name,
+            "reason": "invalid upload_id",
+        })
+        return
+    staging = _staging_path(upload_id)
+    size = _host_file_size(staging)
+    if size == 0:
+        await _notify(ws, {
+            "type": "upload_error",
+            "upload_id": upload_id, "name": name,
+            "reason": "no data received",
+        })
         return
     target = os.path.join(session_dir, name)
     try:
         _host_mkdir_p(session_dir)
-        _host_write_file(target, raw)
+        _host_rename(staging, target)
+        subprocess.run(
+            ["nsenter", "-m", "-t", "1", "chmod", "0644", target],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except subprocess.CalledProcessError as e:
-        msg = f"write failed (rc={e.returncode})"
-        await _notify(ws, {"type": "upload_error", "name": name, "reason": msg})
+        msg = f"finalize failed (rc={e.returncode})"
+        await _notify(ws, {
+            "type": "upload_error",
+            "upload_id": upload_id, "name": name, "reason": msg,
+        })
         try:
             os.write(fd, f"\r\n[drift] upload failed: {name} — {msg}\r\n".encode())
         except OSError:
             pass
         return
-    await _notify(
-        ws,
-        {"type": "upload_ok", "name": name, "path": target, "size": len(raw)},
-    )
-    # And a pty echo for scrollback context — operator can `cat`, `mv`,
-    # `chmod` etc. against the path immediately.
+    await _notify(ws, {
+        "type": "upload_ok",
+        "upload_id": upload_id, "name": name,
+        "path": target, "size": size,
+    })
     try:
-        os.write(fd, f"\r\n[drift] uploaded: {target} ({len(raw)} bytes)\r\n".encode())
+        os.write(fd, f"\r\n[drift] uploaded: {target} ({size} bytes)\r\n".encode())
     except OSError:
         pass
 
 
 async def _ws_to_pty(fd: int, ws, session_dir: str) -> None:
     """Receive WS frames and write to the pty master. Binary frames are
-    raw stdin; text frames are JSON control messages (resize + upload)."""
+    raw stdin; text frames are JSON control (resize + chunked upload
+    protocol — see the module docstring)."""
     async for msg in ws:
         if isinstance(msg, bytes):
             try:
@@ -318,8 +508,14 @@ async def _ws_to_pty(fd: int, ws, session_dir: str) -> None:
                 _set_winsize(fd, int(payload["rows"]), int(payload["cols"]))
             except (KeyError, TypeError, ValueError):
                 pass
-        elif kind == "upload":
-            await _handle_upload(fd, ws, payload, session_dir)
+        elif kind == "upload_start":
+            await _handle_upload_start_or_resume(ws, payload, is_resume=False)
+        elif kind == "upload_resume_query":
+            await _handle_upload_start_or_resume(ws, payload, is_resume=True)
+        elif kind == "upload_chunk":
+            await _handle_upload_chunk(ws, payload)
+        elif kind == "upload_end":
+            await _handle_upload_end(fd, ws, payload, session_dir)
 
 
 async def run(ws_url: str, bearer: str) -> None:
@@ -357,6 +553,12 @@ async def run(ws_url: str, bearer: str) -> None:
     # doesn't race the mkdir. Best-effort; a failure just means the
     # first upload's own _host_mkdir_p will do it (idempotent).
     _host_mkdir_p(session_dir)
+    _host_mkdir_p(STAGING_DIR_ON_HOST)
+    # Housekeeping: reap any orphaned staging files from prior sessions
+    # that never called upload_end. Ones fresher than 24h stay around
+    # so the operator can resume them by re-dropping the same file in
+    # a new terminal session.
+    _host_purge_stale_staging()
     try:
         async with websockets.connect(ws_url, **connect_kwargs) as ws:
             sys.stderr.write(
