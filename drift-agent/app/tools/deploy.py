@@ -551,10 +551,12 @@ async def delete_device(ctx: ToolContext, args: dict) -> dict:
 def _render_install_cmd(name: str, token: str, group_id: str) -> str:
     # Mirror of routes_admin._render_install_cmd. Bearer-only auth — Caddy
     # is configured to NOT basic_auth /drift/api/deploy/agent/* paths.
+    # PUBLIC_URL already carries any path prefix (e.g. https://host/drift).
+    base = (settings.public_url or "").rstrip("/") or "https://YOUR-DRIFT-HOST"
     return (
-        f"curl -sSL https://drift.example.com/drift/api/deploy/agent/install.sh | "
+        f"curl -sSL {base}/api/deploy/agent/install.sh | "
         f"DEVICE_NAME={name} BOOTSTRAP_TOKEN={token} "
-        f"CP_URL=https://drift.example.com/drift/api/deploy "
+        f"CP_URL={base}/api/deploy "
         f"GROUP_ID={group_id} sudo -E bash"
     )
 
