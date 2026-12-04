@@ -4,7 +4,7 @@ set -e
 # Run migrations only when a Postgres URL is configured. Existing
 # observability/alert tools work fine without the deploy schema.
 if [ -n "${DRIFT_PG_URL:-}" ]; then
-  echo "[entrypoint] running alembic upgrade head against ${DRIFT_PG_URL%@*}@..."
+  echo "[entrypoint] running alembic upgrade head against postgres @${DRIFT_PG_URL##*@}"
   alembic upgrade head
 else
   echo "[entrypoint] DRIFT_PG_URL not set; skipping migrations"

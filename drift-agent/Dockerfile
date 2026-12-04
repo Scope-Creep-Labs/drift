@@ -8,14 +8,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 WORKDIR /build
-COPY drift-agent/pyproject.toml ./
+COPY drift-agent/pyproject.toml drift-agent/constraints.txt ./
 # --ignore-installed forces install into /install even when the package is
 # already satisfied by the base image's system Python (e.g. `packaging` is
 # bundled with pip itself, so a vanilla `pip install --prefix=/install
 # packaging` silently no-ops and the runtime stage never gets the files
 # when it copies /install → /usr/local).
 RUN pip install --upgrade pip wheel \
- && pip install --prefix=/install --ignore-installed \
+ && pip install --prefix=/install --ignore-installed -c constraints.txt \
         "fastapi>=0.115.0" \
         "uvicorn[standard]>=0.32.0" \
         "litellm>=1.63.0" \

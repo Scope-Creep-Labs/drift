@@ -68,6 +68,14 @@ type Snapshot = {
     note: string
   }
   releases: ReleaseNote[]
+  // Outcome of the most recent Update now (from the updater helper's
+  // post-update health gate). null when no update has run since install.
+  last_update?: {
+    status: 'running' | 'passed' | 'rolled_back' | 'failed'
+    started_at: string | null
+    finished_at: string | null
+    log_tail: string
+  } | null
 }
 
 export function SoftwareUpdatesModal({
@@ -203,7 +211,8 @@ export function SoftwareUpdatesModal({
       setApplyResult('Update dispatched.')
     }
 
-    // Step 2 — poll up to 45s with force=true, swallowing connection
+    // Step 2 — poll up to ~3 min with force=true (the helper health-gates
+    // the new containers for up to 120s and rolls back on failure), swallowing connection
     // errors silently (502 from Caddy while drift-agent restarts is
     // expected, not a failure the user needs to see). Stop as soon as
     // either:
@@ -213,7 +222,8 @@ export function SoftwareUpdatesModal({
     //       for. This covers agent-only updates where the frontend
     //       digest never moves.
     let completedClean = false
-    for (let i = 0; i < 15; i++) {
+    let rolledBack = false
+    for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, 3000))
       try {
         const res = await fetch(`${apiBase()}/admin/updates/check`, {
@@ -223,6 +233,14 @@ export function SoftwareUpdatesModal({
         if (!res.ok) continue  // 502/etc during restart — silent
         const data: Snapshot = await res.json()
         setSnapshot(data)
+        const st = data.last_update?.status
+        if (st === 'rolled_back' || st === 'failed') {
+          rolledBack = true
+          break
+        }
+        // Health gate still running — the new containers aren't proven
+        // yet, so don't declare success.
+        if (st === 'running') continue
         const live = data.images.find((s) => s.name === 'drift-frontend')?.current_digest
         if (initialFrontendDigest && live && initialFrontendDigest !== live) {
           // Frontend recreated — needsRefresh banner will take over.
@@ -242,7 +260,9 @@ export function SoftwareUpdatesModal({
       }
     }
 
-    if (completedClean) {
+    if (rolledBack) {
+      setApplyResult(null)  // the last-update banner explains it
+    } else if (completedClean) {
       setApplyResult('Update complete.')
     }
     setApplying(false)
@@ -307,6 +327,41 @@ export function SoftwareUpdatesModal({
               The drift-frontend container was recreated. Your current tab is still running the
               previous JS bundle. Refresh to load the new one.
             </Typography>
+          </Alert>
+        )}
+        {snapshot?.last_update && snapshot.last_update.status !== 'passed' && (
+          <Alert
+            severity={
+              snapshot.last_update.status === 'running' ? 'info'
+                : snapshot.last_update.status === 'rolled_back' ? 'warning' : 'error'
+            }
+            sx={{ mb: 2 }}
+          >
+            <Typography variant="body2" fontWeight={600}>
+              {snapshot.last_update.status === 'running' && 'Update in progress — checking the new containers are healthy…'}
+              {snapshot.last_update.status === 'rolled_back' &&
+                'Last update failed its health check and was rolled back automatically'}
+              {snapshot.last_update.status === 'failed' &&
+                'Last update failed — the containers may need attention'}
+            </Typography>
+            {snapshot.last_update.status !== 'running' && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+                {snapshot.last_update.finished_at
+                  ? `${new Date(snapshot.last_update.finished_at).toLocaleString()} · `
+                  : ''}
+                {snapshot.last_update.status === 'rolled_back'
+                  ? `Still running ${snapshot.running_version || 'the previous version'}. Avoid re-applying until a fixed release is out.`
+                  : 'See the updater log below.'}
+              </Typography>
+            )}
+            {snapshot.last_update.log_tail && snapshot.last_update.status !== 'running' && (
+              <Box
+                component="pre"
+                sx={{ mt: 1, mb: 0, maxHeight: 160, overflow: 'auto', fontSize: '0.65rem', whiteSpace: 'pre-wrap' }}
+              >
+                {snapshot.last_update.log_tail.trim()}
+              </Box>
+            )}
           </Alert>
         )}
         {applyResult && !needsRefresh && (

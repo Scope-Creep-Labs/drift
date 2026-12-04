@@ -364,6 +364,46 @@ def _version_tuple(tag: str) -> tuple:
     return tuple(parts)
 
 
+def _last_update_status() -> Optional[dict]:
+    """Outcome of the most recent Update now, read from the exited
+    drift-updater-helper container (kept around for exactly this).
+
+    status: "running" (helper still recreating / health-gating),
+    "passed", "rolled_back" (health gate failed, previous images
+    restored), or "failed" (compose itself errored). None when no
+    helper exists (no update applied since the last install).
+    """
+    try:
+        raw = subprocess.check_output(
+            ["docker", "inspect", "--format",
+             "{{json .State}}", "drift-updater-helper"],
+            stderr=subprocess.DEVNULL, timeout=5,
+        )
+        state = json.loads(raw)
+        logs = subprocess.run(
+            ["docker", "logs", "--tail", "40", "drift-updater-helper"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (subprocess.SubprocessError, ValueError, OSError):
+        return None
+    log_text = (logs.stdout + logs.stderr)[-3000:]
+    if state.get("Running"):
+        status = "running"
+    elif state.get("ExitCode") == 0:
+        status = "passed"
+    elif "[updater] rollback complete" in log_text:
+        status = "rolled_back"
+    else:
+        status = "failed"
+    finished = state.get("FinishedAt") or ""
+    return {
+        "status": status,
+        "started_at": state.get("StartedAt"),
+        "finished_at": None if finished.startswith("0001-") else finished,
+        "log_tail": log_text,
+    }
+
+
 def get_snapshot() -> dict:
     """Snapshot of the current poll result, JSON-serializable."""
     # Lazy import so the module doesn't fail to load if config is broken.
@@ -443,6 +483,7 @@ def get_snapshot() -> dict:
             ),
         },
         "releases": [asdict(r) for r in _snapshot.releases],
+        "last_update": _last_update_status(),
     }
 
 
@@ -450,6 +491,36 @@ async def trigger_check() -> dict:
     """Force an immediate poll. Returns the resulting snapshot."""
     await _poll_once()
     return get_snapshot()
+
+
+# Post-update health gate, run by the detached helper after `compose up`.
+# drift-agent must answer /healthz and drift-frontend must serve / within
+# HEALTH_GATE_SECONDS; otherwise every tracked service is retagged back to
+# the image it was running before the pull and recreated again.
+HEALTH_GATE_SECONDS = 120
+
+
+def _health_or_rollback_script(compose_up: str, previous_images: dict[str, str]) -> str:
+    probe = (
+        "docker exec drift-agent python -c \"import urllib.request; "
+        "urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)\" "
+        ">/dev/null 2>&1 && "
+        "docker exec drift-frontend wget -qO- http://127.0.0.1/ >/dev/null 2>&1"
+    )
+    retag = " && ".join(
+        f"docker tag {previous_images[e['compose_service']]} {e['image']}:{e['tag']}"
+        for e in TRACKED_IMAGES
+        if previous_images.get(e["compose_service"])
+    ) or "true"
+    tries = HEALTH_GATE_SECONDS // 5
+    return (
+        f"ok=0; for i in $(seq 1 {tries}); do sleep 5; "
+        f"if {probe}; then ok=1; break; fi; done; "
+        f"if [ $ok = 1 ]; then echo '[updater] post-update health check passed'; "
+        f"else echo '[updater] post-update health check FAILED after {HEALTH_GATE_SECONDS}s; "
+        f"rolling back to previous images'; {retag} && {compose_up} && "
+        f"echo '[updater] rollback complete'; exit 1; fi"
+    )
 
 
 async def apply_cp_updates() -> dict:
@@ -468,6 +539,20 @@ async def apply_cp_updates() -> dict:
         # Pull is just an image fetch — no compose file needed, talks
         # straight to the daemon.
         env = os.environ.copy()
+        # Remember the image each service is running NOW, so the helper
+        # can roll back to it if the updated stack doesn't come up
+        # healthy (v0.1.74 shipped an image that 500'd every request and
+        # the operator had no way back through the UI — the updater runs
+        # inside the thing that broke).
+        previous_images: dict[str, str] = {}
+        for entry in TRACKED_IMAGES:
+            try:
+                previous_images[entry["compose_service"]] = subprocess.check_output(
+                    ["docker", "inspect", "--format", "{{.Image}}", entry["compose_service"]],
+                    timeout=5, env=env,
+                ).decode().strip()
+            except subprocess.SubprocessError:
+                pass
         pull_log = []
         for entry in TRACKED_IMAGES:
             ref = f"{entry['image']}:{entry['tag']}"
@@ -532,17 +617,22 @@ async def apply_cp_updates() -> dict:
 
         # Brief sleep so this HTTP response can return cleanly before
         # the helper starts churning the parent container.
-        helper_script = (
-            f"sleep 3 && "
+        compose_up = (
             f"docker compose {' '.join(compose_files)} "
             f"--project-directory {deploy_dir} "
             f"up -d --no-deps {' '.join(services)}"
+        )
+        helper_script = f"sleep 3 && {compose_up} && " + _health_or_rollback_script(
+            compose_up, previous_images,
         )
 
         helper_run = subprocess.run(
             [
                 "docker", "run", "-d",
-                "--rm",
+                # No --rm: keep the exited helper so `docker logs
+                # drift-updater-helper` shows whether the post-update
+                # health check passed or rolled back. The next apply
+                # removes it (stale-helper cleanup above).
                 "--name", helper_name,
                 "--user", "0:0",  # avoid the docker.sock group dance
                 "-v", "/var/run/docker.sock:/var/run/docker.sock",

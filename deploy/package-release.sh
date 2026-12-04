@@ -293,6 +293,31 @@ if [ "$PUBLISH" = "true" ]; then
   paths_drift_agent="drift-agent edge-agent"
   paths_drift_frontend="src index.html Dockerfile nginx.conf public package.json package-lock.json vite.config.ts tsconfig.json"
 
+  # Pre-push gate: boot the freshly built drift-agent image in a
+  # throwaway container (no Postgres, no LLM key) and require /healthz to
+  # return 200. v0.1.74 shipped an image whose dependency drift made
+  # FastAPI 500 every request; this would have caught it before push.
+  # A failure aborts the release (set -e) — nothing gets pushed.
+  smoke_test_agent() {
+    local ref=$1 cname="drift-release-smoke-$$" ok=""
+    echo "   smoke test: $ref"
+    docker run -d --rm --name "$cname" "$ref" >/dev/null
+    for _ in $(seq 1 30); do
+      sleep 2
+      if docker exec "$cname" python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/healthz', timeout=3).status == 200 else 1)" >/dev/null 2>&1; then
+        ok=1; break
+      fi
+    done
+    if [ -z "$ok" ]; then
+      echo "  ✗ smoke test FAILED: $ref did not serve /healthz 200 within 60s. Last logs:" >&2
+      docker logs --tail 40 "$cname" >&2 || true
+      docker rm -f "$cname" >/dev/null 2>&1 || true
+      exit 1
+    fi
+    docker rm -f "$cname" >/dev/null 2>&1 || true
+    echo "  ✓ smoke test passed"
+  }
+
   build_image() {
     local name=$1 dockerfile=$2 paths=$3
     local image="ghcr.io/kidproquo/$name"
@@ -315,6 +340,9 @@ if [ "$PUBLISH" = "true" ]; then
       -t "$image:$REL_TAG" \
       -t "$image:latest" \
       "$REPO_ROOT" >/dev/null
+    if [ "$name" = "drift-agent" ]; then
+      smoke_test_agent "$image:$REL_TAG"
+    fi
     docker push "$image:$REL_TAG"  >/dev/null
     docker push "$image:latest"    >/dev/null
   }
