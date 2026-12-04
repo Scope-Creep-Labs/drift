@@ -2,7 +2,7 @@
 
 > Installer + day-2 ops live in [deploy/README.md](./README.md); project overview at the top-level [README.md](../README.md). This doc is the contract between release authors and operators.
 
-Drift's CP (`drift-agent` + `drift-frontend`) ships as docker images, while the surrounding bundle (`install.sh`, `docker-compose.yml`, `config/*.tmpl`) is a tarball you re-extract on the host. The two move on different cadences, so update *handling* is split into two paths. This doc describes the model so release authors and operators stay aligned.
+Drift's CP (`drift-agent` + `drift-frontend`) ships as docker images, while the surrounding bundle (`install.sh`, `docker-compose.yml`, `config/*.tmpl`) is a tarball you re-extract on the host. The two move on different cadences, so update *handling* is split into two paths. This doc describes the model so release authors and operators stay aligned. Managed edge devices have their own update model, covered in [Edge updates](#edge-updates).
 
 ---
 
@@ -128,6 +128,50 @@ Bundle changes can include:
 * `install.sh` itself — e.g. changes to chown/chmod, host user setup, CA bundle detection.
 
 `docker compose pull && up -d` covers the "new image versions of existing services with the same compose contract" case only. The moment the compose contract changes, you need the new bundle on disk. Web-applied bundle updates would either silently corrupt config or fail in confusing ways.
+
+---
+
+## Edge updates
+
+Everything above is about the CP. Managed devices run a `drift-deploy-agent` container, and they follow a different, split model. The **scripts** inside that container update themselves from the CP. The **container image** and the **reporter app** do not.
+
+### What updates automatically
+
+On every check-in the CP returns the SHA-256 prefix of three canonical edge files: `agent_target_sha`, `terminal_bridge_target_sha` and `tunnel_bridge_target_sha` (`drift-agent/app/deploy/routes_agent.py`). The device compares each one to its local copy and pulls the file when they differ.
+
+| File | How it updates | Takes effect |
+|---|---|---|
+| `drift-deploy-agent.sh` | Mismatch → the reconcile loop exits (sentinel `100` → PID 1 `exit 0`) → Docker's `--restart unless-stopped` restarts the container → the start-up bootstrap downloads `$CP_URL/agent/agent.sh`, runs `bash -n`, and execs it if the SHA differs from the baked-in copy | Right after the restart |
+| `terminal-bridge.py` | Downloaded from `$CP_URL/agent/terminal-bridge.py`, checked with `py_compile` and the SHA, then moved over `/opt/drift/terminal-bridge.py`. No restart | Next terminal session |
+| `tunnel-bridge.py` | Same as terminal-bridge, plus a first-install provision if the file is missing | Next tunnel session |
+
+* **Pinned to the running CP release.** The CP serves these files from `/opt/edge-agent/` inside its own image (`COPY edge-agent /opt/edge-agent` in `drift-agent/Dockerfile`), not from GitHub. Devices always converge on the CP release that is running, not on the newest tag.
+* **Catch-up time is about one `POLL_INTERVAL` (30s by default) after the CP update is applied.** The CP caches the target SHAs per process. Both update paths recreate the `drift-agent` container: Update now for image-only releases, and the `install.sh` re-extract for bundle releases. The new values are served on the first check-in afterwards.
+* **Failures are non-fatal.** If a download, syntax check or SHA check fails, the device keeps its current copy and retries on the next check-in. The script baked into the image is the last-known-good fallback.
+
+### What does NOT update automatically
+
+**The edge container image.** `install.sh` builds `drift-deploy-agent:latest` locally on each device from the CP's `/agent/build-context.tar` (Dockerfile + agent script + both bridges). Nothing pulls from a registry, and nothing in the check-in loop rebuilds the image. You must **re-run `install.sh` on each device** to pick up changes to:
+
+* `edge-agent/Dockerfile` (base image, `apk` packages such as `python3`, `py3-websockets`, `docker-cli-compose`)
+* `docker run` flags or mounts in `edge-agent/install.sh`
+* Host-side setup done by `install.sh` (the `drift` user, CA bundle detection, `/etc/drift-deploy/env`)
+
+The scripts baked into a stale image don't matter: the bootstrap replaces them on every restart.
+
+**The reporter stack.** `reporter` is an ordinary deployed app, seeded from `drift-agent/default-apps/reporter/` by `app/deploy/seed.py` at CP boot. When a CP release changes that bundle, the seeder creates a **new `AppRevision`**. Devices reconcile to their `desired_revision_id`, so they keep running the old revision until an operator deploys the new one. Image tags in the bundle are mostly `:latest` (vmagent, cadvisor, node-exporter, process-exporter); only vector is pinned. The agent runs `docker compose pull` before every `up`, so those `:latest` images also move only when a revision is applied.
+
+### Operator checklist after a CP update
+
+1. **Nothing to do** for agent-script or bridge changes. Within about 30s each device's agent version and SHA in the Devices sidebar should match the new release (`AGENT_VERSION` in `drift-deploy-agent.sh`).
+2. **Re-run `install.sh` on each device** only if the release notes say the edge image changed (Dockerfile, deps, run flags or host setup).
+3. **Deploy the new `reporter` revision** only if the release notes say `default-apps/reporter` changed. The same applies to any other seeded default app.
+
+### For release authors
+
+* Changes to `edge-agent/drift-deploy-agent.sh`, `terminal-bridge.py` or `tunnel-bridge.py` ship with the next CP release and reach devices on their own. Bump `AGENT_VERSION` whenever `drift-deploy-agent.sh` changes. It is the only human-readable signal of which script a device runs.
+* Changes to `edge-agent/Dockerfile`, `edge-agent/install.sh` or host setup mean a **per-device re-install**. Say so explicitly in the release notes under *Operator action*.
+* Changes under `drift-agent/default-apps/` produce a new app revision that needs an operator deploy. Call that out in the release notes too.
 
 ---
 
