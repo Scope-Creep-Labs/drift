@@ -109,6 +109,40 @@ def _set_winsize(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+# Linux ioctls (asm-generic values; identical on x86-64 and arm64).
+# Python's termios module doesn't expose them.
+_TIOCSPTLCK = 0x40045431  # unlockpt()
+_TIOCGPTN = 0x80045430    # ptsname() number
+
+
+def _open_host_pty() -> tuple[int, int] | None:
+    """Allocate the pty in the HOST's devpts (through /proc/1/root,
+    readable thanks to --pid host + SYS_PTRACE) instead of this
+    container's.
+
+    Why: login runs in the host's mount namespace (nsenter --mount), so
+    a container-devpts pty's name (/dev/pts/N) means nothing — or a
+    different terminal — there; `tty` says "not a tty". shadow's login
+    (Debian <= 12) tolerates that. util-linux login (Debian 13 trixie
+    and other newer distros) re-validates its terminal by name and exits
+    1 silently, so the session closed with zero bytes.
+
+    Returns (master_fd, slave_fd), or None to fall back to the
+    container pty (old kernels, missing caps)."""
+    try:
+        m = os.open("/proc/1/root/dev/ptmx", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        fcntl.ioctl(m, _TIOCSPTLCK, struct.pack("i", 0))
+        n = struct.unpack("i", fcntl.ioctl(m, _TIOCGPTN, b"\0\0\0\0"))[0]
+        s = os.open(f"/proc/1/root/dev/pts/{n}", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        os.close(m)
+        return None
+    return m, s
+
+
 def _spawn_login() -> tuple[int, int]:
     """fork() + pty.openpty() so the child has a controlling tty. The
     child enters the host's namespaces and execs login — PAM does
@@ -122,7 +156,25 @@ def _spawn_login() -> tuple[int, int]:
     shell from /etc/passwd directly — useful when login is missing or
     PAM is broken — though that path bypasses authentication so it's
     gated on the host not having /bin/login at all (DSM-style cases)."""
-    pid, fd = pty.fork()
+    host_pty = _open_host_pty()
+    if host_pty is None:
+        sys.stderr.write("terminal-bridge: host pty unavailable, using container pty\n")
+        pid, fd = pty.fork()
+    else:
+        fd, slave = host_pty
+        pid = os.fork()
+        if pid == 0:
+            # Same setup pty.fork() does: new session, the slave as
+            # controlling tty and stdio.
+            os.close(fd)
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            for target in (0, 1, 2):
+                os.dup2(slave, target)
+            if slave > 2:
+                os.close(slave)
+        else:
+            os.close(slave)
     if pid == 0:
         # Set TERM so tmux, screen, less, vim, and anything that
         # queries terminfo know what capability set they're talking
@@ -142,8 +194,18 @@ def _spawn_login() -> tuple[int, int]:
         # The diagnostic echo on failure travels back through the pty
         # to the browser's xterm so the operator sees what went wrong.
         host_cmd = (
+            # setsid -c: nsenter --pid must fork, so login would run as
+            # a non-leader child of nsenter's session. util-linux login
+            # (Debian 13+) then takes over the tty's foreground process
+            # group from the background and is stopped by SIGTTOU —
+            # session hangs with no prompt. Making login the leader of
+            # its own session with the pty as controlling tty matches
+            # what getty does. Probe the help text: BusyBox and
+            # util-linux both support -c; anything else falls back.
+            'SETSID=; if command -v setsid >/dev/null 2>&1 && '
+            '  setsid --help 2>&1 | grep -q -- "-c"; then SETSID="setsid -c"; fi; '
             'for L in /bin/login /sbin/login /usr/bin/login /usr/sbin/login; do '
-            '  if [ -x "$L" ]; then exec "$L"; fi; '
+            '  if [ -x "$L" ]; then exec $SETSID "$L"; fi; '
             'done; '
             'echo "drift terminal: no /bin/login on host (looked in '
             '/bin /sbin /usr/bin /usr/sbin)" >&2; '
@@ -172,15 +234,31 @@ def _spawn_login() -> tuple[int, int]:
     return pid, fd
 
 
-async def _pty_to_ws(fd: int, ws) -> None:
+def _child_alive(pid: int) -> bool:
+    try:
+        return os.waitpid(pid, os.WNOHANG) == (0, 0)
+    except ChildProcessError:
+        return False
+
+
+async def _pty_to_ws(fd: int, ws, child_pid: int = 0) -> None:
     """Read from the pty master and forward as binary WS frames. Uses
     an executor for the blocking read because asyncio doesn't have a
     portable read-from-pty primitive."""
     loop = asyncio.get_running_loop()
+    transient_errors = 0
     while True:
         try:
             data = await loop.run_in_executor(None, os.read, fd, READ_CHUNK)
         except OSError:
+            # EIO also happens transiently when login vhangup()s its
+            # tty before re-opening it (only possible with
+            # CAP_SYS_TTY_CONFIG). Keep reading while the child lives;
+            # end the session once it has exited.
+            if child_pid and _child_alive(child_pid) and transient_errors < 100:
+                transient_errors += 1
+                await asyncio.sleep(0.05)
+                continue
             return  # pty closed (login exited)
         if not data:
             return
@@ -572,7 +650,7 @@ async def run(ws_url: str, bearer: str) -> None:
                 # pty read (which would hang until the child shell exits).
                 done, pending = await asyncio.wait(
                     [
-                        asyncio.create_task(_pty_to_ws(fd, ws)),
+                        asyncio.create_task(_pty_to_ws(fd, ws, pid)),
                         asyncio.create_task(_ws_to_pty(fd, ws, session_dir)),
                     ],
                     return_when=asyncio.FIRST_COMPLETED,
